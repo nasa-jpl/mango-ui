@@ -3,13 +3,22 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@nasa-jpl/stellar-react";
 import type { ColGroupDef, ValueGetterParams } from "ag-grid-community";
 import classNames from "classnames";
 import { debounce } from "lodash-es";
-import { CopyPlus, FilterX, MoreVertical, Pencil, Trash2 } from "lucide-react";
+import {
+  CopyPlus,
+  Download,
+  FilterX,
+  MoreVertical,
+  Pencil,
+  Trash2,
+} from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { useAfterMenuClose } from "../../../hooks/afterMenuClose";
 import {
   DataResponse,
   DataResponseDataEntry,
@@ -25,6 +34,11 @@ import { ProductPreview } from "../../../types/page.ts";
 import { DateRange } from "../../../types/time";
 import { DataLayer, TableEntity } from "../../../types/view";
 import { getData, HttpError } from "../../../utilities/api";
+import {
+  ExportRequest,
+  ExportSource,
+  hasAggregates,
+} from "../../../utilities/export";
 import { getDataLayerId, isAbortError } from "../../../utilities/generic";
 import {
   applyFieldThresholds,
@@ -32,6 +46,8 @@ import {
   getFieldMetadataForLayer,
   getProductForLayer,
 } from "../../../utilities/product";
+import { createDataLayer } from "../../../utilities/view";
+import ExportDataModal from "../../app/ExportDataModal";
 import EntityHeader from "../../page/EntityHeader";
 import DataGrid from "../../ui/DataGrid/DataGrid";
 import StatusBadge from "../../ui/StatusBadge.tsx";
@@ -39,6 +55,8 @@ import { Tooltip } from "../../ui/Tooltip.tsx";
 import { CustomFilter } from "./CustomFilter.tsx";
 import "./Table.css";
 import {
+  applyTableLayerTransforms,
+  buildTableExportTable,
   buildThresholdTooltip,
   deriveRowTrippedStatus,
   formatTableCellValue,
@@ -66,6 +84,13 @@ export declare type TableProps = {
   tableEntity: TableEntity;
 };
 
+type TableLayerResult = {
+  layer: DataLayer;
+  notIngested?: boolean;
+  request: ExportRequest;
+  result: DataResponse;
+};
+
 const Table = memo(function Table({
   dateRange,
   showHeader = true,
@@ -90,6 +115,11 @@ const Table = memo(function Table({
   const [rowData, setRowData] = useState<
     Record<string, DataResponseDataEntry>[]
   >([]);
+  // The results currently displayed, or null while loading or after an error
+  const [loadedResults, setLoadedResults] = useState<
+    (TableLayerResult & { supplied: boolean })[] | null
+  >(null);
+  const [exportSource, setExportSource] = useState<ExportSource | null>(null);
   const [clearFiltersCallback, setClearFiltersCallback] = useState<
     (() => void) | null
   >(null);
@@ -360,11 +390,8 @@ const Table = memo(function Table({
   ) => {
     setLoading(true);
     setError(null);
-    let results: {
-      layer: DataLayer;
-      notIngested?: boolean;
-      result: DataResponse;
-    }[] = [];
+    setLoadedResults(null);
+    let results: TableLayerResult[] = [];
     let aborted = false;
     let error = false;
     try {
@@ -393,30 +420,35 @@ const Table = memo(function Table({
     endTime: string | undefined,
     mission?: string | null,
     instrument?: string | null,
-  ): Promise<{
-    layer: DataLayer;
-    notIngested?: boolean;
-    result: DataResponse;
-  }> => {
+  ): Promise<TableLayerResult> => {
     const layerFullId = getDataLayerId(layer);
     if (cancelHandles[layerFullId]) {
       cancelHandles[layerFullId]();
     }
     return new Promise((resolve, reject) => {
-      const computedStartTime = startTime || layer.startTime;
-      const computedEndTime = endTime || layer.endTime;
+      const request: ExportRequest = {
+        mission: mission ?? layer.mission,
+        dataset: layer.dataset,
+        instrument: instrument ?? layer.instrument,
+        version: layer.version,
+        fields: layer.fields,
+        channels: layer.channels ?? [],
+        startTime: startTime || layer.startTime,
+        endTime: endTime || layer.endTime,
+        filter: layer.filter,
+      };
 
       const { json, cancel } = getData(
-        mission ?? layer.mission,
-        layer.dataset,
-        instrument ?? layer.instrument,
-        layer.version,
-        layer.fields,
-        layer.channels ?? [],
-        computedStartTime,
-        computedEndTime,
+        request.mission,
+        request.dataset,
+        request.instrument,
+        request.version,
+        request.fields,
+        request.channels ?? [],
+        request.startTime,
+        request.endTime,
         undefined,
-        layer.filter,
+        request.filter,
       );
       cancelHandles[layerFullId] = cancel;
       json()
@@ -424,6 +456,7 @@ const Table = memo(function Table({
           delete cancelHandles[layerFullId];
           resolve({
             layer,
+            request,
             result,
           });
         })
@@ -437,6 +470,7 @@ const Table = memo(function Table({
             ) {
               resolve({
                 layer,
+                request,
                 result: {
                   data: [],
                   data_begin: "",
@@ -500,45 +534,8 @@ const Table = memo(function Table({
         });
       }
       result.data.forEach((result, i) => {
-        let processedResult: ProcessedDataResponseDataEntry = result;
-
-        // Apply transforms if specified
-        if (layer.transforms?.length) {
-          processedResult = { ...result };
-          Object.keys(processedResult).forEach((key) => {
-            // Apply transforms to specified keys or all keys if none specified
-            if (
-              key !== "timestamp" &&
-              (!layer.transformTargets ||
-                (layer.transformTargets &&
-                  layer.transformTargets.indexOf(key) > -1))
-            ) {
-              const fieldValue = processedResult[key];
-              if (
-                fieldValue &&
-                typeof fieldValue === "object" &&
-                "value" in fieldValue
-              ) {
-                let transformedValue = fieldValue.value as number;
-
-                // Apply each transform
-                layer.transforms?.forEach((transform) => {
-                  if (transform.axis === "y" && transform.type === "self") {
-                    transformedValue *= transform.multiply ?? 1;
-                    transformedValue /= transform.divide ?? 1;
-                    transformedValue += transform.add ?? 0;
-                    transformedValue -= transform.subtract ?? 0;
-                  }
-                });
-
-                processedResult[key] = {
-                  ...fieldValue,
-                  value: transformedValue,
-                };
-              }
-            }
-          });
-        }
+        const processedResult: ProcessedDataResponseDataEntry =
+          applyTableLayerTransforms(result, layer);
 
         Object.keys(processedResult).forEach((key) => {
           // Compute thresholds for result if metadata available for the field
@@ -559,7 +556,58 @@ const Table = memo(function Table({
     });
 
     setRowData(rows);
+    setLoadedResults(
+      finalResults.map((finalResult) => {
+        if ("request" in finalResult) {
+          return { ...(finalResult as TableLayerResult), supplied: false };
+        }
+        // Supplied data may only identify its layer by ID
+        const layer = createDataLayer({
+          ...layers.find(({ id }) => id === finalResult.layer.id),
+          ...finalResult.layer,
+        });
+        return {
+          layer,
+          request: layer,
+          result: finalResult.result as DataResponse,
+          supplied: true,
+        };
+      }),
+    );
   };
+
+  const openExport = () => {
+    if (!loadedResults?.length) {
+      return;
+    }
+    // Layers use their own time ranges when the table isn't synced with the page
+    const starts = loadedResults.map(({ request }) => request.startTime);
+    const ends = loadedResults.map(({ request }) => request.endTime);
+    const hasMixedUnits = loadedResults.some(
+      ({ layer, result }) =>
+        layer.transforms?.length && hasAggregates(result.data, layer.fields),
+    );
+    setExportSource({
+      buildTables: (results) =>
+        loadedResults.map(({ layer }, i) =>
+          buildTableExportTable(layer, results[i].data),
+        ),
+      layers: loadedResults.map(({ request, result, supplied }) => ({
+        fullResRequest: request,
+        request,
+        result,
+        supplied,
+      })),
+      notes: hasMixedUnits
+        ? [
+            "Transforms only apply to full-resolution values in tables. Downsampled values are exported without them, so units may differ between the two options.",
+          ]
+        : [],
+      range: { start: starts.sort()[0], end: ends.sort()[ends.length - 1] },
+      title: tableEntity.title,
+    });
+  };
+  const exportMenu = useAfterMenuClose(openExport);
 
   let selectedPointId;
   let idField = "";
@@ -643,7 +691,10 @@ const Table = memo(function Table({
                       </Button>
                     </DropdownMenuTrigger>
                   </Tooltip>
-                  <DropdownMenuContent className="w-56">
+                  <DropdownMenuContent
+                    className="w-56"
+                    onCloseAutoFocus={exportMenu.onCloseAutoFocus}
+                  >
                     <DropdownMenuItem
                       onClick={() => onEdit()}
                       disabled={!enableEditing}
@@ -662,10 +713,14 @@ const Table = memo(function Table({
                     >
                       <Trash2 /> Delete
                     </DropdownMenuItem>
-                    {/* <DropdownMenuItem>
-                      <Download /> Download Data
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      onSelect={exportMenu.onSelect}
+                      disabled={loading || !loadedResults?.length}
+                    >
+                      <Download /> Export data
                     </DropdownMenuItem>
-                    <DropdownMenuItem>
+                    {/* <DropdownMenuItem>
                       <Camera /> Snapshot
                     </DropdownMenuItem> */}
                   </DropdownMenuContent>
@@ -704,6 +759,13 @@ const Table = memo(function Table({
           }}
         />
       }
+      {exportSource && (
+        <ExportDataModal
+          onClose={() => setExportSource(null)}
+          products={products}
+          source={exportSource}
+        />
+      )}
     </div>
   );
 }, arePropsEqual);

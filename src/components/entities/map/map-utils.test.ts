@@ -1,6 +1,11 @@
 import { expect, test } from "vitest";
-import type { DataResponse, ProductResolution } from "../../../types/api";
+import type {
+  DataResponse,
+  DataResponseDataEntry,
+  ProductResolution,
+} from "../../../types/api";
 import {
+  buildMapExportTable,
   computeDownsamplingFactor,
   extractMapPoints,
   getDurationSeconds,
@@ -120,4 +125,20 @@ test("extractMapPoints accumulates points across results and keeps the last down
       { latitude: 3, longitude: 4 },
     ],
   });
+});
+
+test("buildMapExportTable keeps entries without a location, and other fields", () => {
+  const entries = [
+    { timestamp: "t1", location: { latitude: 1, longitude: 2 }, a: { min: 3 } },
+    { timestamp: "t2", location: null, a: { min: 4 } },
+  ] as unknown as DataResponseDataEntry[];
+  const expected = {
+    columns: ["timestamp", "latitude", "longitude", "a_min"],
+    rows: [
+      ["t1", 1, 2, 3],
+      ["t2", undefined, undefined, 4],
+    ],
+  };
+  expect(buildMapExportTable(["location", "a"], entries)).toEqual(expected);
+  expect(buildMapExportTable(["a"], entries)).toEqual(expected);
 });

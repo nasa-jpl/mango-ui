@@ -1,10 +1,11 @@
-import type { ProductField } from "../../../types/api";
+import type { DataResponseDataEntry, ProductField } from "../../../types/api";
 import type {
   ComputedThresholds,
   ProcessedDataResponseDataEntry,
 } from "../../../types/app";
 import type { Status } from "../../../types/status";
-import type { TableColumn } from "../../../types/view";
+import type { DataLayer, TableColumn } from "../../../types/view";
+import { buildEntryTable, ExportTable } from "../../../utilities/export";
 
 /** The per-field cell shape inside a `DataResponseDataEntry` (a partial aggregation record). */
 export type TableFieldValue = Partial<
@@ -151,4 +152,71 @@ export function buildThresholdTooltip(
     `Lower warning value: ${warnings.lower_value ?? "-"} \n` +
     `Upper warning value: ${warnings.upper_value ?? "-"}`
   );
+}
+
+type TransformLayer = Pick<DataLayer, "transforms" | "transformTargets">;
+
+/**
+ * Apply a layer's own-value (`self`) y transforms to an entry. Only full-resolution
+ * `value`s are transformed; aggregates (avg, min, max) are left as they are. Returns the
+ * original entry when the layer has no transforms, otherwise a copy.
+ */
+export function applyTableLayerTransforms(
+  entry: DataResponseDataEntry,
+  layer: TransformLayer,
+): DataResponseDataEntry {
+  const { transforms = [], transformTargets } = layer;
+  if (!transforms.length) {
+    return entry;
+  }
+  const transformed = { ...entry };
+  Object.keys(transformed).forEach((key) => {
+    // Apply transforms to specified keys or all keys if none specified
+    if (
+      key === "timestamp" ||
+      (transformTargets && !transformTargets.includes(key))
+    ) {
+      return;
+    }
+    const fieldValue = transformed[key];
+    if (
+      fieldValue &&
+      typeof fieldValue === "object" &&
+      "value" in fieldValue
+    ) {
+      let value = fieldValue.value as number;
+      transforms.forEach((transform) => {
+        if (transform.axis === "y" && transform.type === "self") {
+          value *= transform.multiply ?? 1;
+          value /= transform.divide ?? 1;
+          value += transform.add ?? 0;
+          value -= transform.subtract ?? 0;
+        }
+      });
+      transformed[key] = { ...fieldValue, value };
+    }
+  });
+  return transformed;
+}
+
+/**
+ * Build a layer's export table with the table's transforms applied. Unlike the displayed
+ * table, nulls stay blank instead of being turned into numbers by the transforms.
+ */
+export function buildTableExportTable(
+  layer: TransformLayer & Pick<DataLayer, "fields">,
+  entries: DataResponseDataEntry[],
+): ExportTable {
+  const rows = entries.map((entry) => {
+    const transformed = applyTableLayerTransforms(entry, layer);
+    if (transformed !== entry) {
+      layer.fields.forEach((field) => {
+        if ((entry[field]?.value ?? null) === null) {
+          transformed[field] = entry[field];
+        }
+      });
+    }
+    return transformed;
+  });
+  return buildEntryTable(rows, layer.fields);
 }

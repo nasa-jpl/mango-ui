@@ -473,6 +473,57 @@ test("applyLayerTransform derived returns value unchanged when the referenced la
   ).toBe(42);
 });
 
+test("findMatchingPoint gives the same results as scanning outwards from the index", () => {
+  const scan = (points: TimeSeriesPoint[], index: number, x: string) => {
+    for (let step = 0; step < points.length; step++) {
+      const match = [points[index - step], points[index + step]].find(
+        (point) => point?.x === x,
+      );
+      if (match) return match;
+    }
+    return null;
+  };
+  for (const times of ["", "a", "ab", "aab", "abcab", "cabbac", "aaaa"]) {
+    const points = [...times].map((x, i) => pt(x, i));
+    for (let index = 0; index < 12; index++) {
+      for (const x of ["a", "b", "c", "d"]) {
+        expect(findMatchingPoint(points, index, x)).toBe(
+          scan(points, index, x),
+        );
+      }
+    }
+  }
+});
+
+test("findMatchingPoint only indexes the points once", () => {
+  let reads = 0;
+  const point = {
+    ...pt("", 1),
+    get x() {
+      reads++;
+      return "a";
+    },
+  };
+  const points = [point, pt("b", 2)];
+  findMatchingPoint(points, 1, "missing");
+  const firstReads = reads;
+  expect(firstReads).toBeGreaterThan(0);
+  findMatchingPoint(points, 1, "missing");
+  expect(reads).toBe(firstReads);
+});
+
+test("applyLayerTransform derived has no match when the referenced layer has no points", () => {
+  expect(
+    applyLayerTransform(
+      42,
+      pt("2030-01-01T00:00:00.000Z", 0),
+      { type: "derived", axis: "y", add: true, layerId: chartLayer2.id },
+      "field1",
+      [{ layer: chartLayer2, pointsByField: {} }],
+    ),
+  ).toBe(null);
+});
+
 test("applyLayerTransform ignores transforms that are neither self nor derived", () => {
   const point = pt("2030-01-01T00:00:00.000Z", 0);
   const rogue = {

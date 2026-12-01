@@ -33,6 +33,7 @@ import { debounce, throttle } from "lodash-es";
 import {
   Copy,
   CopyPlus,
+  Download,
   Minus,
   MoreVertical,
   Pencil,
@@ -50,6 +51,7 @@ import {
 } from "react";
 import { createRoot, Root } from "react-dom/client";
 import { toast } from "sonner";
+import { useAfterMenuClose } from "../../../hooks/afterMenuClose";
 import {
   DataResponse,
   DataResponseDataEntry,
@@ -64,6 +66,11 @@ import {
 } from "../../../types/view";
 import { getData } from "../../../utilities/api";
 import {
+  ExportRequest,
+  ExportSource,
+  ExportStat,
+} from "../../../utilities/export";
+import {
   convertHexToRGBA,
   getDataLayerId,
   isAbortError,
@@ -77,29 +84,32 @@ import {
 } from "../../../utilities/product";
 import {
   formatDateGPS,
-  isWithinSubsetVersionMaxRange,
   SUBSET_VERSION_MAX_RANGE_DAYS,
 } from "../../../utilities/time";
 import {
-  applyLayerTransforms,
   formatYValue,
   isChartLayerEvent,
   isChartLayerLine,
 } from "../../../utilities/view";
+import ExportDataModal from "../../app/ExportDataModal";
 import EntityHeader from "../../page/EntityHeader";
 import { Tooltip } from "../../ui/Tooltip";
 import "./Chart.css";
 import ChartTooltip from "./ChartTooltip";
 import {
+  buildChartExportTables,
   computeDownsamplingFactor,
   computeFetchWindow,
   createNotIngestedDataResponse,
-  deriveFieldPoints,
   isNotIngestedError,
+  processChartLayers,
+  resolveSubsetVersionFilter,
   toDimension,
 } from "./chart-data";
 
 ChartJS.register(zoomPlugin);
+
+const SUBSET_VERSION_WARNING = `Subset versions are unavailable for time ranges beyond ${SUBSET_VERSION_MAX_RANGE_DAYS} days. Showing data for all subset versions.`;
 
 let tooltipRoot: Root;
 
@@ -129,9 +139,22 @@ export type CustomChartData = {
   data?: TimeSeriesPoint[];
   raw: DataResponseDataEntry;
   selected: boolean;
+  /** Position before transforms are applied */
+  sourceX?: string;
+  /** Which of the entry's statistics this point plots */
+  stat?: ExportStat;
   tooltipLabel?: string;
   x: string;
   y: number;
+};
+
+type ChartLayerResult = {
+  layer: ChartLayer;
+  notIngested?: boolean;
+  request: ExportRequest;
+  result: DataResponse;
+  /** True when the data came from the entity itself rather than the API */
+  supplied?: boolean;
 };
 
 type CustomChartType = ChartJS<
@@ -165,6 +188,11 @@ export const Chart = ({
   const [interactionAxes, setInteractionAxes] = useState<Mode>("x");
   const [error, setError] = useState<Error | null>();
   const [hasNotIngestedLayers, setHasNotIngestedLayers] = useState(false);
+  // The results currently plotted, or null while loading or after an error
+  const [loadedResults, setLoadedResults] = useState<ChartLayerResult[] | null>(
+    null,
+  );
+  const [exportSource, setExportSource] = useState<ExportSource | null>(null);
   // Data captured on right-click, used to populate the copy context menu.
   const [copyMenu, setCopyMenu] = useState<{
     rows: { label: string; value: string }[];
@@ -499,85 +527,7 @@ export const Chart = ({
 
     setHasNotIngestedLayers(results.some((r) => r.notIngested));
 
-    // Process result points
-    const processedData: {
-      data_count: number;
-      downsampling_factor: number;
-      layer: ChartLayer;
-      pointsByField: Record<string, CustomChartData[]>;
-      unit: string;
-    }[] = results.map(({ result, layer }) => {
-      // Get metadata for this result layer in order to determine
-      // the optimal decimation factor to use when requesting data
-      // TODO for time series we could convert date string -> ms and convert back to string later for chartjs?
-      // or maybe chartjs is ok with ms though there may be issues with that approach
-      const pointsByField: Record<string, CustomChartData[]> = {};
-      result.data.forEach((d) => {
-        layer.fields.forEach((field) => {
-          const fieldMetadata = getFieldMetadataForLayer(
-            field,
-            layer,
-            products,
-          );
-          const fieldValue = d[field];
-          const timestamp = d.timestamp;
-          if (!fieldValue || typeof timestamp !== "string") return;
-
-          const points = deriveFieldPoints(
-            d,
-            field,
-            fieldMetadata,
-            result.downsampling_factor,
-            result.nominal_data_interval_seconds,
-          );
-          if (!pointsByField[field]) {
-            pointsByField[field] = [];
-          }
-          pointsByField[field].push(...points);
-        });
-      });
-      const firstFieldMetadata = getFieldMetadataForLayer(
-        layer.fields[0],
-        layer,
-        products,
-      );
-      return {
-        layer,
-        unit: firstFieldMetadata?.unit || "",
-        pointsByField,
-        data_count: result.data_count,
-        downsampling_factor: result.downsampling_factor,
-      };
-    });
-
-    // Transformed points
-    processedData.forEach(({ layer, pointsByField, ...rest }, i) => {
-      const newPointsByField = pointsByField;
-      if (layer.transforms?.length) {
-        Object.keys(newPointsByField).forEach((key) => {
-          const existingData = newPointsByField[key];
-          newPointsByField[key] = existingData
-            .map((point, j) => {
-              // Apply transforms to specified keys or all keys if none specified
-              if (
-                !layer.transformTargets ||
-                (layer.transformTargets &&
-                  layer.transformTargets.indexOf(key) > -1)
-              ) {
-                return applyLayerTransforms(
-                  point,
-                  layer,
-                  processedData,
-                  j,
-                ) as CustomChartData;
-              }
-              return point;
-            })
-            .filter((point) => !!point); // filter out null points;
-        });
-      }
-      processedData[i] = { layer, pointsByField: newPointsByField, ...rest };
-    });
+    const processedData = processChartLayers(results, products);
 
     // @ts-expect-error TODO chartjs is difficult to type dynamically here
     const newChartJSDatasets: ChartDataset<
@@ -814,6 +764,7 @@ export const Chart = ({
 
     // Trigger a chartJS update
     chartRef.current.update();
+    setLoadedResults(results);
   };
 
   const fetchLayerData = (
@@ -824,11 +775,7 @@ export const Chart = ({
     endTime: string | undefined,
     mission?: string,
     instrument?: string,
-  ): Promise<{
-    layer: ChartLayer;
-    notIngested?: boolean;
-    result: DataResponse;
-  }> => {
+  ): Promise<ChartLayerResult> => {
     const layerFullId = getDataLayerId(layer);
     if (cancelHandles[layerFullId]) {
       cancelHandles[layerFullId]();
@@ -856,12 +803,30 @@ export const Chart = ({
         chartSize,
       );
 
+      const request: ExportRequest = {
+        mission: mission ?? layer.mission,
+        dataset: layer.dataset,
+        instrument: instrument ?? layer.instrument,
+        version: layer.version,
+        fields: layer.fields,
+        channels: layer.channels ?? [],
+        // TODO: check whether or not to sync with page date range
+        startTime: computedStartTime,
+        endTime: computedEndTime,
+        filter: layer.filter,
+      };
+
       if (chartEntity.data) {
         const matchingData = chartEntity.data
           ? chartEntity.data.find((d) => d.layer.id === layer.id)
           : null;
         if (matchingData) {
-          resolve({ layer, result: matchingData.result as DataResponse });
+          resolve({
+            layer,
+            request,
+            result: matchingData.result as DataResponse,
+            supplied: true,
+          });
           return;
         } else {
           reject(new Error("Bad"));
@@ -869,41 +834,39 @@ export const Chart = ({
         }
       }
 
-      // subset_version only exists in full-resolution data, so a
-      // subset_version filter requires fetching at full resolution. Within
-      // the supported short-range window, force full resolution; beyond it,
-      // drop the filter and downsample as usual.
-      let layerFilter = layer.filter;
-      if (
-        Array.isArray(layerFilter) &&
-        layerFilter.some((f) => f.trim().startsWith("subset_version="))
-      ) {
-        if (isWithinSubsetVersionMaxRange(computedStartTime, computedEndTime)) {
-          downsamplingFactor = 1;
-        } else {
-          layerFilter = layerFilter.filter(
-            (f) => !f.trim().startsWith("subset_version="),
-          );
-          // Fixed id so repeated fetches/layers update one toast instead of stacking
-          toast.warning(
-            `Subset versions are unavailable for time ranges beyond ${SUBSET_VERSION_MAX_RANGE_DAYS} days. Showing data for all subset versions.`,
-            { id: "subset-version-range-warning", richColors: true },
-          );
-        }
-      }
-
-      const { json, cancel } = getData(
-        mission ?? layer.mission,
-        layer.dataset,
-        instrument ?? layer.instrument,
-        layer.version,
-        layer.fields,
-        layer.channels ?? [],
-        // TODO: check whether or not to sync with page date range
+      const {
+        dropped,
+        filter: layerFilter,
+        forceFullResolution,
+      } = resolveSubsetVersionFilter(
+        layer.filter,
         computedStartTime,
         computedEndTime,
+      );
+      if (forceFullResolution) {
+        downsamplingFactor = 1;
+      }
+      if (dropped) {
+        // Fixed id so repeated fetches/layers update one toast instead of stacking
+        toast.warning(SUBSET_VERSION_WARNING, {
+          id: "subset-version-range-warning",
+          richColors: true,
+        });
+      }
+
+      request.filter = layerFilter;
+
+      const { json, cancel } = getData(
+        request.mission,
+        request.dataset,
+        request.instrument,
+        request.version,
+        request.fields,
+        request.channels ?? [],
+        request.startTime,
+        request.endTime,
         downsamplingFactor,
-        layerFilter,
+        request.filter,
       );
       cancelHandles[layerFullId] = cancel;
       json()
@@ -911,6 +874,7 @@ export const Chart = ({
           delete cancelHandles[layerFullId];
           resolve({
             layer,
+            request,
             result,
           });
         })
@@ -920,6 +884,7 @@ export const Chart = ({
             if (isNotIngestedError(error)) {
               resolve({
                 layer,
+                request,
                 result: createNotIngestedDataResponse(),
                 notIngested: true,
               });
@@ -1045,11 +1010,8 @@ export const Chart = ({
   ) => {
     setLoading(true);
     setError(null);
-    let results: {
-      layer: ChartLayer;
-      notIngested?: boolean;
-      result: DataResponse;
-    }[] = [];
+    setLoadedResults(null);
+    let results: ChartLayerResult[] = [];
     let aborted = false;
     let error = false;
     try {
@@ -1323,6 +1285,56 @@ export const Chart = ({
     }
   };
 
+  const openExport = () => {
+    if (!chartRef.current || !loadedResults) {
+      return;
+    }
+    // Use the time range on screen, which can differ from the page's when zoomed
+    const { min, max } = chartRef.current.scales.x;
+    const range = {
+      start: new Date(min).toISOString(),
+      end: new Date(max).toISOString(),
+    };
+    let droppedSubsetVersions = false;
+    const layers = loadedResults.map(({ layer, request, result, supplied }) => {
+      const { startTime, endTime } = computeFetchWindow(
+        range.start,
+        range.end,
+        layer,
+      );
+      const { dropped, filter } = resolveSubsetVersionFilter(
+        layer.filter,
+        startTime,
+        endTime,
+      );
+      droppedSubsetVersions ||= dropped;
+      return {
+        fullResRequest: { ...request, startTime, endTime, filter },
+        request,
+        result,
+        supplied,
+      };
+    });
+    setExportSource({
+      buildTables: (results) =>
+        buildChartExportTables(
+          loadedResults.map(({ layer }, i) => ({ layer, result: results[i] })),
+          products,
+          range,
+        ),
+      layers,
+      notes: droppedSubsetVersions
+        ? [
+            `Includes all subset versions, since they can't be filtered beyond ${SUBSET_VERSION_MAX_RANGE_DAYS} days.`,
+          ]
+        : [],
+      range,
+      requiresAccurateFactor: true,
+      title: chartEntity.title,
+    });
+  };
+  const exportMenu = useAfterMenuClose(openExport);
+
   const isLoading = typeof loadingProp === "boolean" ? loadingProp : loading;
 
   const renderChartOverlays = () => {
@@ -1482,7 +1494,10 @@ export const Chart = ({
                     </Button>
                   </DropdownMenuTrigger>
                 </Tooltip>
-                <DropdownMenuContent className="w-56">
+                <DropdownMenuContent
+                  className="w-56"
+                  onCloseAutoFocus={exportMenu.onCloseAutoFocus}
+                >
                   <DropdownMenuItem
                     onClick={() => onEdit()}
                     disabled={!enableEditing}
@@ -1500,6 +1515,13 @@ export const Chart = ({
                     disabled={!enableEditing}
                   >
                     <Trash2 /> Delete
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    onSelect={exportMenu.onSelect}
+                    disabled={isLoading || !loadedResults?.length}
+                  >
+                    <Download /> Export data
                   </DropdownMenuItem>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem onClick={resetPan}>
@@ -1527,9 +1549,6 @@ export const Chart = ({
                   </DropdownMenuRadioGroup>
 
                   {/* <DropdownMenuItem>
-                    <Download /> Download Data
-                  </DropdownMenuItem>
-                  <DropdownMenuItem>
                     <Camera /> Snapshot
                   </DropdownMenuItem> */}
                 </DropdownMenuContent>
@@ -1579,6 +1598,13 @@ export const Chart = ({
           {renderChartOverlays()}
         </div>
       </div>
+      {exportSource && (
+        <ExportDataModal
+          onClose={() => setExportSource(null)}
+          products={products}
+          source={exportSource}
+        />
+      )}
     </div>
   );
 };

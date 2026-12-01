@@ -1,9 +1,13 @@
 import { expect, test } from "vitest";
+import { generateTestProduct } from "../../../test-utils/factories/product";
 import {
+  DataResponse,
   DataResponseDataEntry,
+  Product,
   ProductAggregationType,
   ProductField,
 } from "../../../types/api";
+import { DateRange } from "../../../types/time";
 import { ChartLayer } from "../../../types/view";
 import { HttpError } from "../../../utilities/api";
 import type { CustomChartData } from "./Chart";
@@ -14,11 +18,14 @@ import {
   computeTooltipTop,
   countUniqueSubsetVersions,
   createNotIngestedDataResponse,
+  buildChartExportTables,
   deriveFieldPoints,
   expandLayerBySubsetVersion,
   isNotIngestedError,
+  processChartLayers,
   ProcessedLayerData,
   resolveFetchFields,
+  resolveSubsetVersionFilter,
   toDimension,
 } from "./chart-data";
 
@@ -259,6 +266,7 @@ test("isNotIngestedError is false for non-4xx statuses and non-HttpErrors", () =
 // --- deriveFieldPoints ------------------------------------------------------
 
 const TS = "2020-01-01T00:00:00.000Z";
+const MID = "2020-01-01T00:00:30.000Z";
 
 function meta(types: ProductAggregationType[]): ProductField {
   return {
@@ -283,7 +291,7 @@ function entry(
 test("deriveFieldPoints returns a single raw point when downsampling is off", () => {
   const d = entry({ value: 42 });
   expect(deriveFieldPoints(d, "temp", null, 1, null)).toEqual([
-    { x: TS, y: 42, raw: d, selected: false },
+    { x: TS, y: 42, raw: d, selected: false, sourceX: TS, stat: "value" },
   ]);
 });
 
@@ -308,15 +316,15 @@ test("deriveFieldPoints emits min and max points at the window midpoint when the
   const d = entry({ min: 1, max: 9 });
   // nominal 60s → midpoint is +30s from the timestamp.
   expect(deriveFieldPoints(d, "temp", meta(["min", "max"]), 2, 60)).toEqual([
-    { x: "2020-01-01T00:00:30.000Z", y: 1, raw: d, selected: false },
-    { x: "2020-01-01T00:00:30.000Z", y: 9, raw: d, selected: false },
+    { x: MID, y: 1, raw: d, selected: false, sourceX: MID, stat: "min" },
+    { x: MID, y: 9, raw: d, selected: false, sourceX: MID, stat: "max" },
   ]);
 });
 
 test("deriveFieldPoints emits a single midpoint point when min equals max", () => {
   const d = entry({ min: 5, max: 5 });
   expect(deriveFieldPoints(d, "temp", meta(["min", "max"]), 2, 60)).toEqual([
-    { x: "2020-01-01T00:00:30.000Z", y: 5, raw: d, selected: false },
+    { x: MID, y: 5, raw: d, selected: false, sourceX: MID, stat: "min" },
   ]);
 });
 
@@ -329,7 +337,7 @@ test("deriveFieldPoints places the midpoint at the timestamp when the interval i
 test("deriveFieldPoints uses avg at the raw timestamp when only avg is supported", () => {
   const d = entry({ avg: 7 });
   expect(deriveFieldPoints(d, "temp", meta(["avg"]), 2, 60)).toEqual([
-    { x: TS, y: 7, raw: d, selected: false },
+    { x: TS, y: 7, raw: d, selected: false, sourceX: TS, stat: "avg" },
   ]);
 });
 
@@ -536,4 +544,378 @@ test("computeTooltipTop positions the tooltip above the caret", () => {
   expect(computeTooltipTop(200, 10, 40, 5)).toBe(163);
   // 0 + 0 - 30 + 4 - 12 = -38
   expect(computeTooltipTop(0, 4, 30, 0)).toBe(-38);
+});
+
+// --- resolveSubsetVersionFilter ---------------------------------------------
+
+test("resolveSubsetVersionFilter leaves other filters alone", () => {
+  const range = ["2020-01-01T00:00:00Z", "2021-01-01T00:00:00Z"] as const;
+  for (const filter of [undefined, [], ["a=1", "my_subset_version=2"]]) {
+    expect(resolveSubsetVersionFilter(filter, ...range)).toEqual({
+      dropped: false,
+      filter,
+      forceFullResolution: false,
+    });
+  }
+});
+
+test("resolveSubsetVersionFilter keeps the filter up to 5 days, then drops it", () => {
+  const filter = ["a=1", " subset_version=2"];
+  expect(
+    resolveSubsetVersionFilter(
+      filter,
+      "2020-01-01T00:00:00.000Z",
+      "2020-01-06T00:00:00.000Z",
+    ),
+  ).toEqual({ dropped: false, filter, forceFullResolution: true });
+  expect(
+    resolveSubsetVersionFilter(
+      filter,
+      "2020-01-01T00:00:00.000Z",
+      "2020-01-06T00:00:00.001Z",
+    ),
+  ).toEqual({ dropped: true, filter: ["a=1"], forceFullResolution: false });
+});
+
+// --- processChartLayers / buildChartExportTables ----------------------------
+
+const DAY: DateRange = {
+  start: "2020-01-01T00:00:00.000Z",
+  end: "2020-01-02T00:00:00.000Z",
+};
+
+function at(seconds: number): string {
+  return new Date(Date.parse(TS) + seconds * 1000).toISOString();
+}
+
+function row(seconds: number, fields: object): DataResponseDataEntry {
+  return {
+    timestamp: at(seconds),
+    ...fields,
+  } as unknown as DataResponseDataEntry;
+}
+
+function response(
+  data: DataResponseDataEntry[],
+  factor = 1,
+  interval: number | null = null,
+): DataResponse {
+  return {
+    ...createNotIngestedDataResponse(),
+    data,
+    data_count: data.length,
+    downsampling_factor: factor,
+    nominal_data_interval_seconds: interval,
+  };
+}
+
+function products(types: ProductAggregationType[]): Product[] {
+  return [
+    {
+      ...generateTestProduct(),
+      id: "DS",
+      mission: { id: "M", label: "M" },
+      available_fields: [meta(types)],
+    },
+  ];
+}
+
+const addTen = { type: "self", axis: "y", add: 10 } as const;
+const addMinute = { type: "self", axis: "x", add: 60000 } as const;
+
+test("processChartLayers groups transformed points by field", () => {
+  const data = [
+    row(0, { temp: { value: 1 }, other: { value: 2 } }),
+    row(1, { temp: null, other: { value: 3 } }),
+  ];
+  const layer = lineLayer({
+    fields: ["temp", "other"],
+    transforms: [addTen],
+    transformTargets: ["temp"],
+  });
+  const [result] = processChartLayers(
+    [{ layer, result: response(data) }],
+    products([]),
+  );
+  expect(result).toMatchObject({
+    layer,
+    unit: "K",
+    data_count: 2,
+    downsampling_factor: 1,
+  });
+  expect(result.pointsByField.temp.map(({ y }) => y)).toEqual([11]);
+  expect(result.pointsByField.other.map(({ y }) => y)).toEqual([2, 3]);
+  expect(result.pointsByField.temp[0].raw).toBe(data[0]);
+});
+
+test("processChartLayers skips bad timestamps and has no unit without metadata", () => {
+  const bad = { timestamp: 5, temp: { value: 1 } };
+  const [result] = processChartLayers(
+    [
+      {
+        layer: lineLayer({ transforms: [] }),
+        result: response([bad as unknown as DataResponseDataEntry]),
+      },
+    ],
+    [],
+  );
+  expect(result.unit).toBe("");
+  expect(result.pointsByField).toEqual({});
+});
+
+test("processChartLayers transforms every field without targets, in layer order", () => {
+  const derived = (layerId: string) =>
+    ({ type: "derived", axis: "y", add: true, layerId }) as const;
+  const result = response([row(0, { temp: { value: 1 }, b: { value: 2 } })]);
+  const processedLayers = processChartLayers(
+    [
+      { layer: lineLayer({ id: "a", transforms: [derived("b")] }), result },
+      {
+        layer: lineLayer({
+          id: "b",
+          fields: ["temp", "b"],
+          transforms: [addTen],
+        }),
+        result,
+      },
+      { layer: lineLayer({ id: "c", transforms: [derived("b")] }), result },
+    ],
+    [],
+  );
+  // The first layer sees b before its transform (1), the last one sees it after (11)
+  expect(
+    processedLayers.map(({ pointsByField }) => pointsByField.temp[0].y),
+  ).toEqual([2, 11, 12]);
+  expect(processedLayers[1].pointsByField.b[0].y).toBe(12);
+});
+
+test("buildChartExportTables keeps repeated timestamps, nulls and API timestamps", () => {
+  const timestamp = "2020-01-01T00:00:01.123456+00:00";
+  const data = [
+    row(0, { timestamp, temp: { value: 1 }, location: { latitude: 5, longitude: 6 } }),
+    row(0, { timestamp, temp: { value: null }, location: null }),
+    row(2, {}),
+  ];
+  const layer = lineLayer({
+    fields: ["temp", "location", "timestamp", "temp"],
+    transforms: [addTen],
+    transformTargets: ["temp"],
+  });
+  expect(
+    buildChartExportTables([{ layer, result: response(data) }], [], DAY),
+  ).toEqual([
+    {
+      columns: ["timestamp", "latitude", "longitude", "temp"],
+      rows: [
+        [timestamp, 5, 6, 11],
+        [timestamp, undefined, undefined, null],
+        [at(2), undefined, undefined, null],
+      ],
+    },
+  ]);
+});
+
+test("buildChartExportTables writes one row per bucket at the bucket's start", () => {
+  const data = [
+    row(0, { temp: { min: 1, max: 9 } }),
+    row(60, { temp: { min: 5, max: 5 } }),
+    row(120, { temp: { min: null, max: null } }),
+  ];
+  const [table] = buildChartExportTables(
+    [
+      {
+        layer: lineLayer({ transforms: [addTen] }),
+        result: response(data, 60, 60),
+      },
+    ],
+    products(["min", "max"]),
+    DAY,
+  );
+  expect(table).toEqual({
+    columns: ["timestamp", "temp_min", "temp_max"],
+    rows: [
+      [at(0), 11, 19],
+      [at(60), 15, 15],
+      [at(120), null, null],
+    ],
+  });
+});
+
+test("buildChartExportTables exports max when every bucket has min equal to max", () => {
+  const [table] = buildChartExportTables(
+    [
+      {
+        layer: lineLayer(),
+        result: response([row(0, { temp: { min: 5, max: 5 } })], 60, 60),
+      },
+    ],
+    products(["min", "max"]),
+    DAY,
+  );
+  expect(table.columns).toEqual(["timestamp", "temp_min", "temp_max"]);
+  expect(table.rows).toEqual([[at(0), 5, 5]]);
+});
+
+test("buildChartExportTables exports averages when there's no min and max", () => {
+  const [table] = buildChartExportTables(
+    [
+      {
+        layer: lineLayer({ transforms: [addMinute] }),
+        result: response([row(0, { temp: { avg: 4 } })], 60, 60),
+      },
+    ],
+    products(["avg"]),
+    DAY,
+  );
+  expect(table).toEqual({
+    columns: ["timestamp", "temp_avg"],
+    rows: [[at(60), 4]],
+  });
+});
+
+test("buildChartExportTables shifts times before clipping to the visible range", () => {
+  const data = [0, 60, 120, 180].map((s) =>
+    row(s, { temp: { min: s, max: s + 1 } }),
+  );
+  const [table] = buildChartExportTables(
+    [
+      {
+        layer: lineLayer({ transforms: [addMinute] }),
+        result: response(data, 60, 60),
+      },
+    ],
+    products(["min", "max"]),
+    { start: at(120), end: at(180) },
+  );
+  // Both ends of the range are included
+  expect(table.rows).toEqual([
+    [at(120), 60, 61],
+    [at(180), 120, 121],
+  ]);
+});
+
+test("buildChartExportTables only shifts times when the first field is targeted", () => {
+  const result = response([row(0, { temp: { value: 1 }, b: { value: 2 } })]);
+  const timestamps = [["temp"], ["b"]].map(
+    (transformTargets) =>
+      buildChartExportTables(
+        [
+          {
+            layer: lineLayer({
+              fields: ["temp", "b"],
+              transforms: [addTen, addMinute],
+              transformTargets,
+            }),
+            result,
+          },
+        ],
+        [],
+        DAY,
+      )[0].rows[0][0],
+  );
+  expect(timestamps).toEqual([at(60), at(0)]);
+});
+
+test("buildChartExportTables leaves dropped points blank, or drops rows with no time", () => {
+  const results = (axis: "x" | "y") => [
+    {
+      layer: lineLayer({
+        transforms: [{ type: "derived", axis, layerId: "ref" }],
+      }),
+      result: response([
+        row(0, { temp: { value: 1 } }),
+        row(1, { temp: { value: 2 } }),
+      ]),
+    },
+    {
+      layer: lineLayer({ id: "ref" }),
+      result: response([
+        row(1, { temp: { value: 5 } }),
+        row(2, { temp: { value: 6 } }),
+      ]),
+    },
+  ];
+  expect(buildChartExportTables(results("y"), [], DAY)[0].rows).toEqual([
+    [at(0), undefined],
+    [at(1), 2],
+  ]);
+  expect(buildChartExportTables(results("x"), [], DAY)[0].rows).toEqual([
+    [at(1), 2],
+  ]);
+});
+
+test("buildChartExportTables handles a reference layer with no data", () => {
+  const [table] = buildChartExportTables(
+    [
+      {
+        layer: lineLayer({
+          transforms: [
+            { type: "derived", axis: "y", add: true, layerId: "ref" },
+          ],
+        }),
+        result: response([row(0, { temp: { value: 1 } })]),
+      },
+      { layer: lineLayer({ id: "ref" }), result: response([]) },
+    ],
+    [],
+    DAY,
+  );
+  expect(table.rows).toEqual([[at(0), undefined]]);
+});
+
+test("buildChartExportTables uses the timestamp of events with missing fields", () => {
+  const [table] = buildChartExportTables(
+    [
+      {
+        layer: eventLayer({ fields: ["start", "end"] }),
+        result: response([
+          row(0, { start: { value: at(0) } }),
+          row(150, { start: { value: at(0) } }),
+          row(150, {}),
+        ]),
+      },
+    ],
+    [],
+    { start: at(100), end: at(200) },
+  );
+  expect(table.rows).toEqual([
+    [at(150), at(0), null],
+    [at(150), null, null],
+  ]);
+});
+
+test("buildChartExportTables keeps events that overlap the visible range", () => {
+  const visible = { start: at(100), end: at(200) };
+  const event = (start: unknown, end: unknown, timestamp = 0) =>
+    row(timestamp, { start: { value: start }, end: { value: end } });
+  const data = [
+    event(at(50), at(99)),
+    event(at(50), at(100)),
+    event(at(50), at(250)),
+    event(at(250), at(150)), // reversed
+    event(at(200), at(250)),
+    event(at(201), at(250)),
+    event("invalid", at(150)), // falls back to the timestamp, which isn't visible
+    event(at(0), "invalid", 150), // falls back to the timestamp, which is
+    event(null, null, 150),
+  ];
+  const getRows = (overrides: Partial<ChartLayer>) =>
+    buildChartExportTables(
+      [
+        {
+          layer: eventLayer({ fields: ["start", "end"], ...overrides }),
+          result: response(data),
+        },
+      ],
+      [],
+      visible,
+    )[0].rows.map((cells) => data.findIndex((d) => d.start.value === cells[1] && d.end.value === cells[2]));
+
+  expect(getRows({ style: "bar" })).toEqual([1, 2, 3, 4, 7, 8]);
+  // Defaults to the first two fields
+  expect(
+    getRows({ dataFieldStart: undefined, dataFieldEnd: undefined }),
+  ).toEqual([1, 2, 3, 4, 7, 8]);
+  // Scatter events are a single point at their start
+  expect(getRows({ style: "scatter" })).toEqual([4, 8]);
 });

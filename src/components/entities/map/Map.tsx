@@ -1,18 +1,30 @@
 import {
+  Button,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@nasa-jpl/stellar-react";
+import {
   Cartesian3,
   Viewer as CesiumViewer,
   Color,
   ProviderViewModel,
   WebMapTileServiceImageryProvider,
 } from "cesium";
+import { Download, MoreVertical } from "lucide-react";
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useAfterMenuClose } from "../../../hooks/afterMenuClose";
 import { DataResponse, Product } from "../../../types/api";
 import { DateRange } from "../../../types/time";
 import { MapEntity, MapLayer } from "../../../types/view";
 import { getData } from "../../../utilities/api";
+import { ExportRequest, ExportSource } from "../../../utilities/export";
 import { getDataLayerId, isAbortError } from "../../../utilities/generic";
 import { getProductForLayer } from "../../../utilities/product";
+import ExportDataModal from "../../app/ExportDataModal";
 import EntityHeader from "../../page/EntityHeader";
+import { Tooltip } from "../../ui/Tooltip";
 import "./Map.css";
 import {
   MAX_ZOOM_DISTANCE,
@@ -20,6 +32,7 @@ import {
   gibsTilingScheme,
 } from "./lib/gibs";
 import {
+  buildMapExportTable,
   computeDownsamplingFactor,
   extractMapPoints,
   getDurationSeconds,
@@ -29,6 +42,12 @@ export declare type MapProps = {
   dateRange: DateRange;
   mapEntity: MapEntity;
   products: Product[];
+};
+
+type MapLayerResult = {
+  layer: MapLayer;
+  request: ExportRequest;
+  result: DataResponse;
 };
 
 export const Map = ({ mapEntity, products, dateRange }: MapProps) => {
@@ -41,6 +60,11 @@ export const Map = ({ mapEntity, products, dateRange }: MapProps) => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<Error | null>();
   const [hasData, setHasData] = useState(false);
+  // The results currently displayed, or null while loading or after an error
+  const [loadedResults, setLoadedResults] = useState<MapLayerResult[] | null>(
+    null,
+  );
+  const [exportSource, setExportSource] = useState<ExportSource | null>(null);
 
   const cancelHandles = useMemo(() => {
     return {} as Record<string, () => void>;
@@ -51,7 +75,7 @@ export const Map = ({ mapEntity, products, dateRange }: MapProps) => {
     products: Product[],
     startTime: string | undefined,
     endTime: string | undefined,
-  ): Promise<{ layer: MapLayer; result: DataResponse }> => {
+  ): Promise<MapLayerResult> => {
     const layerFullId = getDataLayerId(layer);
     if (cancelHandles[layerFullId]) {
       cancelHandles[layerFullId]();
@@ -73,16 +97,27 @@ export const Map = ({ mapEntity, products, dateRange }: MapProps) => {
         MAX_POINT_NUMBER,
       );
 
-      const { json, cancel } = getData(
-        layer.mission,
-        layer.dataset,
-        layer.instrument,
-        layer.version,
-        layer.fields,
-        layer.channels ?? [],
+      const request: ExportRequest = {
+        mission: layer.mission,
+        dataset: layer.dataset,
+        instrument: layer.instrument,
+        version: layer.version,
+        fields: layer.fields,
+        channels: layer.channels ?? [],
         // TODO: check whether or not to sync with page date range
-        computedStartTime,
-        computedEndTime,
+        startTime: computedStartTime,
+        endTime: computedEndTime,
+      };
+
+      const { json, cancel } = getData(
+        request.mission,
+        request.dataset,
+        request.instrument,
+        request.version,
+        request.fields,
+        request.channels ?? [],
+        request.startTime,
+        request.endTime,
         downsamplingFactor,
       );
       cancelHandles[layerFullId] = cancel;
@@ -91,6 +126,7 @@ export const Map = ({ mapEntity, products, dateRange }: MapProps) => {
           delete cancelHandles[layerFullId];
           resolve({
             layer,
+            request,
             result,
           });
         })
@@ -111,10 +147,8 @@ export const Map = ({ mapEntity, products, dateRange }: MapProps) => {
   ) => {
     setLoading(true);
     setError(null);
-    let results: {
-      layer: MapLayer;
-      result: DataResponse;
-    }[] = [];
+    setLoadedResults(null);
+    let results: MapLayerResult[] = [];
     let aborted = false;
     let error = false;
     try {
@@ -156,6 +190,7 @@ export const Map = ({ mapEntity, products, dateRange }: MapProps) => {
     const { downsampling, points } = extractMapPoints(results);
 
     setHasData(points.length > 0);
+    setLoadedResults(results);
 
     if (viewerRef.current) {
       // Clear existing points/lines
@@ -292,13 +327,73 @@ export const Map = ({ mapEntity, products, dateRange }: MapProps) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dateRange, products, mapEntity.layers]);
 
+  const openExport = () => {
+    if (!loadedResults?.length) {
+      return;
+    }
+    const { startTime, endTime } = loadedResults[0].request;
+    setExportSource({
+      buildTables: (results) =>
+        loadedResults.map(({ request }, i) =>
+          buildMapExportTable(request.fields, results[i].data),
+        ),
+      layers: loadedResults.map(({ request, result }) => ({
+        fullResRequest: request,
+        request,
+        result,
+      })),
+      notes: [],
+      range: { start: startTime, end: endTime },
+      title: mapEntity.title,
+    });
+  };
+  const exportMenu = useAfterMenuClose(openExport);
+
   return (
     <React.Fragment>
-      <EntityHeader title={mapEntity.title} />
+      <EntityHeader
+        title={mapEntity.title}
+        rightContent={
+          <div className="right-content h-full border-r">
+            <DropdownMenu>
+              <Tooltip content="More options">
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    aria-label="More options"
+                    className="h-full w-[28px] rounded-none"
+                    variant="ghost"
+                    size="icon"
+                  >
+                    <MoreVertical size={16} className="select-none" />
+                  </Button>
+                </DropdownMenuTrigger>
+              </Tooltip>
+              <DropdownMenuContent
+                className="w-56"
+                onCloseAutoFocus={exportMenu.onCloseAutoFocus}
+              >
+                <DropdownMenuItem
+                  onSelect={exportMenu.onSelect}
+                  disabled={loading || !loadedResults?.length}
+                >
+                  <Download /> Export data
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        }
+      />
       <div className="cesium-container">
         <div className="viewer-container" ref={mapRef} />
         {renderMapOverlays()}
       </div>
+      {exportSource && (
+        <ExportDataModal
+          onClose={() => setExportSource(null)}
+          products={products}
+          source={exportSource}
+        />
+      )}
     </React.Fragment>
   );
 };

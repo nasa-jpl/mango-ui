@@ -19,12 +19,6 @@ type ReleaseHighlight = {
 
 const recentHighlights: ReleaseHighlight[] = [
   {
-    title: "More quick time-range presets",
-    pr: "188",
-    description:
-      "Added 3-day, 7-day, and latest-24hr presets for the time range selector.",
-  },
-  {
     title: '"No data ingested" handling on plots and tables',
     description:
       "4xx API responses are now surfaced as a distinct no-data state in charts and tables.",
@@ -39,6 +33,11 @@ const recentHighlights: ReleaseHighlight[] = [
     pr: "234",
     description:
       "Manually resizing a compact table now persists instead of snapping back to the auto-fit width.",
+  },
+  {
+    title: "Export data to CSV",
+    description:
+      "Charts, tables, and maps can now be exported from their header menu, at the displayed or full resolution.",
   },
 ];
 
