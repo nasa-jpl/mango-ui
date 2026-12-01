@@ -92,7 +92,8 @@ export function applyLayerTransform(
     if (matchingLayer && field) {
       // Find matching value in time
       const matchingPoint = findMatchingPoint(
-        matchingLayer.pointsByField[field],
+        // The layer has no points for this field if it returned no data
+        matchingLayer.pointsByField[field] ?? [],
         index,
         point.x,
       );
@@ -115,31 +116,57 @@ export function applyLayerTransform(
 }
 
 /* Find matching point starting at the given index where the point time matches the given ms.
-   Scan forwards and then backwards to find the point. If step count is exceeded, bail.
+   If several match, use the closest to the index, preferring earlier points. Matches that
+   are as far from the index as there are points are ignored.
 */
 export function findMatchingPoint(
   points: TimeSeriesPoint[],
   index = 0,
   dateString = "",
-) {
+): TimeSeriesPoint | null {
   const pointAtIndex = points[index];
   if (pointAtIndex && pointAtIndex.x === dateString) {
     return pointAtIndex;
   }
 
-  let step = 0;
-  while (step < points.length) {
-    const leftPoint = points[index - step];
-    if (leftPoint && leftPoint.x === dateString) {
-      return leftPoint;
+  let closestPoint = null;
+  let closestDistance = points.length;
+  // Positions are in ascending order, so the earlier point wins a tie
+  getPointPositions(points)
+    .get(dateString)
+    ?.forEach((position) => {
+      const distance = Math.abs(position - index);
+      if (distance < closestDistance) {
+        closestPoint = points[position];
+        closestDistance = distance;
+      }
+    });
+  return closestPoint;
+}
+
+const pointPositionsCache = new WeakMap<
+  TimeSeriesPoint[],
+  Map<string, number[]>
+>();
+
+/* Positions of points by time. Cached per array, since scanning every point for each
+   lookup is too slow for full-resolution data. Arrays must not be modified once searched.
+*/
+function getPointPositions(points: TimeSeriesPoint[]): Map<string, number[]> {
+  let positions = pointPositionsCache.get(points);
+  if (!positions) {
+    positions = new Map<string, number[]>();
+    for (let i = 0; i < points.length; i++) {
+      const matches = positions.get(points[i].x);
+      if (matches) {
+        matches.push(i);
+      } else {
+        positions.set(points[i].x, [i]);
+      }
     }
-    const rightPoint = points[index + step];
-    if (rightPoint && rightPoint.x === dateString) {
-      return rightPoint;
-    }
-    step++;
+    pointPositionsCache.set(points, positions);
   }
-  return null;
+  return positions;
 }
 
 /* Apply layer transformations to a point at the given index */

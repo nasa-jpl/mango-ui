@@ -7,12 +7,30 @@
 import {
   DataResponse,
   DataResponseDataEntry,
+  Product,
   ProductField,
   ProductResolution,
 } from "../../../types/api";
+import { DateRange } from "../../../types/time";
 import { ChartLayer, DataLayer } from "../../../types/view";
 import { HttpError } from "../../../utilities/api";
-import { isChartLayerLine } from "../../../utilities/view";
+import {
+  createEmptyDataResponse,
+  ExportStat,
+  ExportTable,
+  getLocationCells,
+  getLocationColumns,
+  getStatColumn,
+  getValueFields,
+  parseApiTime,
+} from "../../../utilities/export";
+import { getFieldMetadataForLayer } from "../../../utilities/product";
+import { isWithinSubsetVersionMaxRange } from "../../../utilities/time";
+import {
+  applyLayerTransforms,
+  isChartLayerEvent,
+  isChartLayerLine,
+} from "../../../utilities/view";
 import type { CustomChartData } from "./Chart";
 
 /** Inputs needed to compute the fetch time window (subset of a layer). */
@@ -143,16 +161,38 @@ export function isNotIngestedError(error: unknown): boolean {
 
 /** The empty response substituted for a not-ingested (4xx) layer. */
 export function createNotIngestedDataResponse(): DataResponse {
+  return createEmptyDataResponse();
+}
+
+export type SubsetVersionFilter = {
+  /** True when the subset_version filter was removed because the range is too long. */
+  dropped: boolean;
+  filter: string[] | undefined;
+  /** True when the filter is kept, which is only possible at full resolution. */
+  forceFullResolution: boolean;
+};
+
+/**
+ * subset_version only exists in full-resolution data, so a subset_version filter requires
+ * fetching at full resolution. Within the supported short-range window, force full
+ * resolution; beyond it, drop the filter and downsample as usual.
+ */
+export function resolveSubsetVersionFilter(
+  filter: string[] | undefined,
+  startTime: string,
+  endTime: string,
+): SubsetVersionFilter {
+  const isSubsetVersion = (f: string) => f.trim().startsWith("subset_version=");
+  if (!Array.isArray(filter) || !filter.some(isSubsetVersion)) {
+    return { dropped: false, filter, forceFullResolution: false };
+  }
+  if (isWithinSubsetVersionMaxRange(startTime, endTime)) {
+    return { dropped: false, filter, forceFullResolution: true };
+  }
   return {
-    data: [],
-    data_begin: "",
-    data_count: 0,
-    data_end: "",
-    downsampling_factor: 1,
-    from_isotimestamp: "",
-    nominal_data_interval_seconds: null,
-    query_elapsed_ms: 0,
-    to_isotimestamp: "",
+    dropped: true,
+    filter: filter.filter((f) => !isSubsetVersion(f)),
+    forceFullResolution: false,
   };
 }
 
@@ -284,6 +324,8 @@ export function deriveFieldPoints(
       y: fieldValue.value as number,
       raw: d,
       selected: false,
+      sourceX: timestamp,
+      stat: "value",
     });
   } else {
     if (!fieldMetadata) return points;
@@ -305,6 +347,8 @@ export function deriveFieldPoints(
         y: fieldValue.min as number,
         raw: d,
         selected: false,
+        sourceX: middleTime,
+        stat: "min",
       });
       if (fieldValue.min !== fieldValue.max) {
         points.push({
@@ -312,6 +356,8 @@ export function deriveFieldPoints(
           y: fieldValue.max as number,
           raw: d,
           selected: false,
+          sourceX: middleTime,
+          stat: "max",
         });
       }
     } else if (
@@ -322,10 +368,208 @@ export function deriveFieldPoints(
         y: fieldValue.avg as number,
         raw: d,
         selected: false,
+        sourceX: timestamp,
+        stat: "avg",
       });
     }
   }
   return points;
+}
+
+/**
+ * Turn fetched layer results into transformed points, grouped by field. Layers are
+ * transformed in order, so a derived transform sees the already transformed points of
+ * earlier layers and the untransformed points of later ones.
+ */
+export function processChartLayers(
+  results: { layer: ChartLayer; result: DataResponse }[],
+  products: Product[],
+): ProcessedLayerData[] {
+  const processedData: ProcessedLayerData[] = results.map(
+    ({ result, layer }) => {
+      // TODO for time series we could convert date string -> ms and convert back to string later for chartjs?
+      // or maybe chartjs is ok with ms though there may be issues with that approach
+      const pointsByField: Record<string, CustomChartData[]> = {};
+      const metadataByField = new Map(
+        layer.fields.map((field) => [
+          field,
+          getFieldMetadataForLayer(field, layer, products),
+        ]),
+      );
+      result.data.forEach((d) => {
+        layer.fields.forEach((field) => {
+          if (!d[field] || typeof d.timestamp !== "string") return;
+          const points = deriveFieldPoints(
+            d,
+            field,
+            metadataByField.get(field),
+            result.downsampling_factor,
+            result.nominal_data_interval_seconds,
+          );
+          if (!pointsByField[field]) {
+            pointsByField[field] = [];
+          }
+          pointsByField[field].push(...points);
+        });
+      });
+      return {
+        layer,
+        unit: metadataByField.get(layer.fields[0])?.unit || "",
+        pointsByField,
+        data_count: result.data_count,
+        downsampling_factor: result.downsampling_factor,
+      };
+    },
+  );
+
+  processedData.forEach(({ layer, pointsByField }) => {
+    if (!layer.transforms?.length) return;
+    Object.keys(pointsByField).forEach((field) => {
+      // Apply transforms to specified fields or all fields if none specified
+      if (layer.transformTargets && !layer.transformTargets.includes(field)) {
+        return;
+      }
+      pointsByField[field] = pointsByField[field]
+        .map(
+          (point, i) =>
+            applyLayerTransforms(
+              point,
+              layer,
+              processedData,
+              i,
+            ) as CustomChartData | null,
+        )
+        .filter((point) => point !== null);
+    });
+  });
+
+  return processedData;
+}
+
+type PointsByStat = Partial<Record<ExportStat, CustomChartData>>;
+
+/** Index a field's points by the entry they came from, since timestamps can repeat. */
+function groupPointsByEntry(
+  points: CustomChartData[],
+): Map<DataResponseDataEntry, PointsByStat> {
+  const groups = new Map<DataResponseDataEntry, PointsByStat>();
+  points.forEach((point) => {
+    const group = groups.get(point.raw) ?? {};
+    // Always set by deriveFieldPoints
+    group[point.stat as ExportStat] = point;
+    groups.set(point.raw, group);
+  });
+  return groups;
+}
+
+/**
+ * Build one export table per layer from the same transformed points the chart plots, with
+ * one row per entry (or per bucket when downsampled), clipped to the visible range.
+ */
+export function buildChartExportTables(
+  results: { layer: ChartLayer; result: DataResponse }[],
+  products: Product[],
+  visibleRange: DateRange,
+): ExportTable[] {
+  const visibleStart = parseApiTime(visibleRange.start);
+  const visibleEnd = parseApiTime(visibleRange.end);
+
+  return processChartLayers(results, products).map(
+    ({ layer, pointsByField }, layerIndex) => {
+      const pointGroups = new Map(
+        Object.entries(pointsByField).map(([field, points]) => [
+          field,
+          groupPointsByEntry(points),
+        ]),
+      );
+      const getPoints = (
+        field: string,
+        entry: DataResponseDataEntry,
+      ): PointsByStat => pointGroups.get(field)?.get(entry) ?? {};
+
+      const valueColumns = getValueFields(layer.fields).flatMap((field) => {
+        const points = pointsByField[field] ?? [];
+        const isRange = points.some((p) => p.stat === "min" || p.stat === "max");
+        const isAverage = points.some((p) => p.stat === "avg");
+        const stats: ExportStat[] = isRange
+          ? ["min", "max"]
+          : isAverage
+            ? ["avg"]
+            : ["value"];
+        return stats.map((stat) => ({ field, stat }));
+      });
+
+      const primaryField = layer.fields[0];
+      const shiftsTime =
+        !!layer.transforms?.some(({ axis }) => axis === "x") &&
+        (layer.transformTargets?.includes(primaryField) ?? true);
+
+      // The entry's own time plus any time transform, or null if that can't be determined
+      const getTimestamp = (entry: DataResponseDataEntry): string | null => {
+        if (!shiftsTime) return entry.timestamp;
+        const { value, min, max, avg } = getPoints(primaryField, entry);
+        const point = value ?? min ?? max ?? avg;
+        if (!point) return null;
+        const shift =
+          parseApiTime(point.x) - parseApiTime(point.sourceX as string);
+        return new Date(parseApiTime(entry.timestamp) + shift).toISOString();
+      };
+
+      const isVisible = (entry: DataResponseDataEntry, timestamp: string) => {
+        let start = parseApiTime(timestamp);
+        let end = start;
+        if (isChartLayerEvent(layer)) {
+          // Matches how the chart positions events; scatter events have no duration
+          const startField = layer.dataFieldStart ?? layer.fields[0];
+          const endField =
+            layer.style === "scatter"
+              ? startField
+              : (layer.dataFieldEnd ?? layer.fields[1]);
+          const eventTimes = [startField, endField].map((field) =>
+            new Date(getPoints(field, entry).value?.y ?? NaN).getTime(),
+          );
+          if (!eventTimes.some(Number.isNaN)) {
+            start = Math.min(...eventTimes);
+            end = Math.max(...eventTimes);
+          }
+        }
+        return start <= visibleEnd && end >= visibleStart;
+      };
+
+      const getCell = (
+        entry: DataResponseDataEntry,
+        field: string,
+        stat: ExportStat,
+      ) => {
+        // Transforms turn nulls into numbers, so check the original value
+        if ((entry[field]?.[stat] ?? null) === null) return null;
+        // A single (min) point is plotted when min and max are equal
+        const isSinglePoint =
+          stat === "max" && entry[field].min === entry[field].max;
+        return getPoints(field, entry)[isSinglePoint ? "min" : stat]?.y;
+      };
+
+      const rows: unknown[][] = [];
+      results[layerIndex].result.data.forEach((entry) => {
+        const timestamp = getTimestamp(entry);
+        if (timestamp === null || !isVisible(entry, timestamp)) return;
+        rows.push([
+          timestamp,
+          ...getLocationCells(entry, layer.fields),
+          ...valueColumns.map(({ field, stat }) => getCell(entry, field, stat)),
+        ]);
+      });
+
+      return {
+        columns: [
+          "timestamp",
+          ...getLocationColumns(layer.fields),
+          ...valueColumns.map(({ field, stat }) => getStatColumn(field, stat)),
+        ],
+        rows,
+      };
+    },
+  );
 }
 
 /**

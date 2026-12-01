@@ -1,4 +1,9 @@
-import type { DataResponse, ProductResolution } from "../../../types/api";
+import type {
+  DataResponse,
+  DataResponseDataEntry,
+  ProductResolution,
+} from "../../../types/api";
+import { buildEntryTable, ExportTable } from "../../../utilities/export";
 
 export declare type Location = {
   latitude: number;
@@ -61,4 +66,15 @@ export function extractMapPoints(results: { result: DataResponse }[]): {
   });
 
   return { downsampling, points };
+}
+
+/**
+ * Build a map layer's export table. Always includes the location columns, and unlike the
+ * plotted points, keeps entries that have no location.
+ */
+export function buildMapExportTable(
+  fields: string[],
+  entries: DataResponseDataEntry[],
+): ExportTable {
+  return buildEntryTable(entries, ["location", ...fields]);
 }

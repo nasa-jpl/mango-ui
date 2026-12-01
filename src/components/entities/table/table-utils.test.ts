@@ -1,10 +1,13 @@
 import { expect, test } from "vitest";
+import type { DataResponseDataEntry } from "../../../types/api";
 import type {
   ComputedThresholds,
   ProcessedDataResponseDataEntry,
 } from "../../../types/app";
-import type { TableColumn } from "../../../types/view";
+import type { DataTransform, TableColumn } from "../../../types/view";
 import {
+  applyTableLayerTransforms,
+  buildTableExportTable,
   buildThresholdTooltip,
   deriveRowTrippedStatus,
   formatTableCellValue,
@@ -273,4 +276,97 @@ test("buildThresholdTooltip renders a dash for each missing (null) threshold val
       "Lower warning value: - \n" +
       "Upper warning value: -",
   );
+});
+
+// --- applyTableLayerTransforms / buildTableExportTable ----------------------
+
+const double: DataTransform = { axis: "y", type: "self", multiply: 2 };
+
+function row(fields: object): DataResponseDataEntry {
+  return { timestamp: "t1", ...fields } as unknown as DataResponseDataEntry;
+}
+
+test("applyTableLayerTransforms returns the original entry without transforms", () => {
+  const entry = row({ a: { value: 1 } });
+  expect(applyTableLayerTransforms(entry, {})).toBe(entry);
+  expect(applyTableLayerTransforms(entry, { transforms: [] })).toBe(entry);
+});
+
+test("applyTableLayerTransforms multiplies, divides, adds, then subtracts", () => {
+  const entry = row({ a: { value: 10, _thresholds: 1 } });
+  const transforms: DataTransform[] = [
+    { axis: "y", type: "self", add: 5, subtract: 1, multiply: 6, divide: 4 },
+    double,
+  ];
+  // (10 * 6 / 4 + 5 - 1) * 2
+  expect(applyTableLayerTransforms(entry, { transforms })).toEqual(
+    row({ a: { value: 38, _thresholds: 1 } }),
+  );
+  expect(entry).toEqual(row({ a: { value: 10, _thresholds: 1 } }));
+});
+
+test("applyTableLayerTransforms skips operations that aren't set", () => {
+  const entry = row({ a: { value: 10 } });
+  const transforms: DataTransform[] = [{ axis: "y", type: "self", add: 1 }];
+  expect(applyTableLayerTransforms(entry, { transforms })).toEqual(
+    row({ a: { value: 11 } }),
+  );
+});
+
+test("applyTableLayerTransforms only changes targeted values", () => {
+  const entry = row({
+    a: { value: 1 },
+    b: { value: 1 },
+    c: { avg: 1 },
+    d: null,
+    e: "raw",
+  });
+  expect(
+    applyTableLayerTransforms(entry, {
+      transforms: [double],
+      transformTargets: ["a", "c", "d", "e", "timestamp"],
+    }),
+  ).toEqual({ ...entry, a: { value: 2 } });
+});
+
+test("applyTableLayerTransforms transforms every field without targets", () => {
+  const entry = row({ a: { value: 1 }, b: { value: 2 } });
+  expect(applyTableLayerTransforms(entry, { transforms: [double] })).toEqual(
+    row({ a: { value: 2 }, b: { value: 4 } }),
+  );
+});
+
+test("applyTableLayerTransforms never transforms the timestamp", () => {
+  const entry = { timestamp: { value: 1 } } as unknown as DataResponseDataEntry;
+  expect(applyTableLayerTransforms(entry, { transforms: [double] })).toEqual(
+    entry,
+  );
+});
+
+test("applyTableLayerTransforms ignores x and derived transforms", () => {
+  const entry = row({ a: { value: 1 } });
+  const transforms = [
+    { ...double, axis: "x" },
+    { ...double, type: "derived", layerId: "other" },
+  ] as DataTransform[];
+  expect(applyTableLayerTransforms(entry, { transforms })).toEqual(entry);
+});
+
+test("buildTableExportTable keeps nulls blank and aggregates untransformed", () => {
+  const entries = [
+    row({ a: { value: 3 }, b: { min: 1, max: 2, avg: 1.5 } }),
+    row({ a: { value: null } }),
+  ];
+  const expected = (value: number) => ({
+    columns: ["timestamp", "a", "b_min", "b_max", "b_avg"],
+    rows: [
+      ["t1", value, 1, 2, 1.5],
+      ["t1", null, undefined, undefined, undefined],
+    ],
+  });
+  const fields = ["a", "b"];
+  expect(
+    buildTableExportTable({ fields, transforms: [double] }, entries),
+  ).toEqual(expected(6));
+  expect(buildTableExportTable({ fields }, entries)).toEqual(expected(3));
 });

@@ -17,8 +17,8 @@ export type Product = {
     label: string;
   };
   processing_level: string;
-  /* maximum number of values that the query will return */
-  query_result_limit: number;
+  /* maximum number of values that the query will return, null if unlimited (non-time-series products) */
+  query_result_limit: number | null;
   /* the field in the dataset that denotes the time axis */
   timestamp_field: string;
 };

@@ -109,13 +109,13 @@ export default defineConfig(({ mode }) => {
         // (e.g. hooks/resizeObserver.tsx:12, ProductsSelector.tsx:40-45,69); those
         // floors are deliberately low and should be ratcheted back up as tests land.
         thresholds: {
-          // Pure core — must stay saturated (§4). Aggregate: L/S/F 100, B 96.05
+          // Pure core — must stay saturated (§4). Aggregate: L/S/F 100, B 97.70
           // (product.ts drags branches to 88.88 per-file).
           "src/utilities/**": {
             lines: 99,
             statements: 99,
             functions: 99,
-            branches: 96,
+            branches: 97,
           },
           // Extracted pure-logic modules (also under the Stryker scope). Fully
           // covered today — keep them there.
@@ -150,6 +150,12 @@ export default defineConfig(({ mode }) => {
             branches: 100,
           },
           // Interaction/wiring components characterized in Phase 3.
+          "src/components/app/ExportDataModal.tsx": {
+            lines: 99,
+            statements: 99,
+            functions: 99,
+            branches: 96,
+          },
           "src/components/app/SaveViewModal.tsx": {
             lines: 98,
             statements: 98,
@@ -182,10 +188,10 @@ export default defineConfig(({ mode }) => {
             branches: 92,
           },
           "src/hooks/**": {
-            lines: 81,
-            statements: 81,
-            functions: 75,
-            branches: 50,
+            lines: 88,
+            statements: 88,
+            functions: 85,
+            branches: 75,
           },
         },
       },
